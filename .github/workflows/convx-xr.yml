@@ -1,0 +1,66 @@
+name: Convx XR device IPA
+on:
+  push:
+    branches: [xr-device-build]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '21'
+          distribution: temurin
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Select Xcode
+        run: |
+          if [ -d /Applications/Xcode_16.4.app ]; then
+            sudo xcode-select --switch /Applications/Xcode_16.4.app/Contents/Developer
+          fi
+          xcodebuild -version
+      - name: Patch device framework and remove watch embedding
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('clients/kmp/iosApp/ConvxKmpHost.xcodeproj/project.pbxproj')
+          s = p.read_text()
+          assert 'iosSimulatorArm64/debugFramework' in s
+          s = s.replace('iosSimulatorArm64/debugFramework', 'iosArm64/debugFramework')
+          s = s.replace('B30000000000000000000004 /* Embed Watch Content */,', '')
+          s = s.replace('dependencies = (B90000000000000000000002, );', 'dependencies = ();')
+          p.write_text(s)
+          PY
+      - name: Common playback and library tests
+        run: |
+          chmod +x gradlew
+          ./gradlew -p clients/kmp :playback-core:desktopTest :playback-data:desktopTest :library-data:desktopTest --no-configuration-cache --console=plain
+      - name: Compile physical iPhone framework
+        run: ./gradlew -p clients/kmp :shared:linkDebugFrameworkIosArm64 --no-configuration-cache --console=plain
+      - name: Build unsigned device app
+        run: |
+          xcodebuild -project clients/kmp/iosApp/ConvxKmpHost.xcodeproj -target ConvxKmpHost -configuration Debug -sdk iphoneos ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=17.0 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/convx-build" build
+      - name: Check device architecture, deployment target and package
+        run: |
+          APP="$RUNNER_TEMP/convx-build/ConvxKmpHost.app"
+          BIN="$APP/ConvxKmpHost"
+          test -f "$BIN"
+          xcrun lipo -verify_arch arm64 "$BIN"
+          xcrun vtool -show-build "$BIN" | tee "$RUNNER_TEMP/device-build.txt"
+          grep -E 'platform +IOS$' "$RUNNER_TEMP/device-build.txt"
+          plutil -lint "$APP/Info.plist"
+          plutil -extract MinimumOSVersion raw -o - "$APP/Info.plist" | grep -x '17.0'
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$RUNNER_TEMP/Convx-XR-unsigned.ipa" Payload)
+          unzip -t "$RUNNER_TEMP/Convx-XR-unsigned.ipa"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Convx-XR-unsigned-IPA
+          path: |
+            ${{ runner.temp }}/Convx-XR-unsigned.ipa
+            ${{ runner.temp }}/device-build.txt
+          if-no-files-found: error
